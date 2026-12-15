@@ -1,76 +1,57 @@
-# Specify the audio output device (e.g., hw:1,0 for ALSA).
-# If left empty or this key is commented out/removed, the script will attempt
-# to auto-detect the Raspberry Pi headphone jack.
-# If auto-detection fails, an error will be logged, and no audio will play
-# until a device is explicitly configured.
-audio_output_device = "hw:1,0"
-# Default opening and closing times
-default_open_time = "09:00"
-default_close_time = "21:00"
+# RATA Configuration (TOML v1.0.0)
 
-# Time in minutes before opening and after closing to play the music
+# --- AUDIO & MEDIA SETTINGS ---
+# ALSA/audio output device:
+# - Leave empty ("") to auto-detect the Raspberry Pi headphone/analog jack.
+# - Use "hw:1,0" (from `aplay -l`) for direct ALSA on Raspberry Pi OS Trixie Lite.
+# - Use "default" on Raspberry Pi OS Trixie Desktop if PipeWire locks direct hw devices.
+audio_output_device = ""
+
+# Background music directory (relative to working directory ~/Radio or an absolute path).
+background_music_folder = "bgmusic"
+
+# --- SYSTEM BEHAVIOR ---
+# Interval in minutes to check this file for changes.
+config_check_interval = 120
+
+# Set to true only for memory usage troubleshooting on Linux/Raspberry Pi.
+enable_memory_logging = false
+
+# --- OPERATING HOURS ---
+# Default times used if no daily override is set.
+# Uses TOML v1.0.0 native time format HH:MM:SS (legacy "HH:MM" strings are also supported).
+default_open_time = 09:00:00
+default_close_time = 21:00:00
+
+# Buffer times (in minutes) to play music before opening and after closing.
 time_before_opening = 15
 time_after_closing = 15
 
-# Interval in minutes to check the configuration file for changes
-config_check_interval = 120
+# --- WEEKLY SCHEDULE ---
+# Daily overrides for opening and closing times.
+# Empty tables {} fall back to default_open_time / default_close_time.
+# Example override:
+# monday = { open_time = 11:00:00, close_time = 18:30:00 }
+[weekly_schedule]
+monday    = {}
+tuesday   = {}
+wednesday = {}
+thursday  = {}
+friday    = {}
+saturday  = {}
+sunday    = {}
 
-# Enable or disable memory usage logging (useful for troubleshooting)
-enable_memory_logging = false
+# --- ANNOUNCEMENTS ---
+# Global announcements that play every day. Format: "HH:MM" = "filename.mp3"
+# Example: default_announcements = { "12:00" = "noon_chime.mp3" }
+default_announcements = {}
 
-# Specify the folder for background music.
-# If commented out or left empty, the script will look for a 'bgmusic' folder
-# in the working directory (e.g., ~/Radio/bgmusic).
-# background_music_folder = "/path/to/your/music"
-
-# Weekly schedule for opening and closing times
-[weekly_schedule.monday]
-# This is example time what differs from default times.
-# open_time = "11:00"
-# close_time = "18:30"
-
-[weekly_schedule.tuesday]
-# No specific time, uses default
-
-[weekly_schedule.wednesday]
-# No specific time, uses default
-
-[weekly_schedule.thursday]
-# No specific time, uses default
-
-[weekly_schedule.friday]
-# No specific time, uses default
-
-[weekly_schedule.saturday]
-# No specific time, uses default
-
-[weekly_schedule.sunday]
-# No specific time, uses default
-
-# Default announcements schedule
-[default_announcements]
-# This is example of default announcement.
-# "12:30" = "someaudiofile.mp3"
-# "13:30" = "someotheraudiofile.wav"
-
-# Weekly schedule for announcements
-[announcements.monday]
-# No specific announcements, uses default
-
-[announcements.tuesday]
-# No specific announcements, uses default
-
-[announcements.wednesday]
-# No specific announcements, uses default
-
-[announcements.thursday]
-# No specific announcements, uses default
-
-[announcements.friday]
-# No specific announcements, uses default
-
-[announcements.saturday]
-# No specific announcements, uses default
-
-[announcements.sunday]
-# No specific announcements, uses default
+# Specific announcement overrides for each day of the week (empty {} falls back to default_announcements).
+[announcements]
+monday    = {}
+tuesday   = {}
+wednesday = {}
+thursday  = {}
+friday    = {}
+saturday  = {}
+sunday    = {}

@@ -1,95 +1,87 @@
 # -*- coding: utf-8 -*-
-import toml
-import time
-from datetime import datetime, timedelta
-import vlc
-import os
-import logging
+from datetime import datetime, time as dt_time, timedelta
 import hashlib
-import subprocess
+import logging
+import os
 import re
-import resource
-from typing import Union
+import subprocess
+import time
+from typing import Optional, Union
 
-# Define working directories and file paths / Määrake töökaustad ja failiteed
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib  # Fallback for Python < 3.11
+
+try:
+    import resource
+except ImportError:
+    resource = None
+
+import vlc
+
+# Working directories and file paths
 WORKING_DIR = os.path.expanduser("~/Radio")
 CONFIG_PATH = os.path.join(WORKING_DIR, "config.toml")
 LOG_DIR = os.path.join(WORKING_DIR, "logs")
-if not os.path.exists(LOG_DIR):
-    os.makedirs(LOG_DIR)
-# LOG_FILE global variable: Its role changes. It will be updated by setup_logging.
-# Initialize it here for clarity, though setup_logging will define its operational value.
-LOG_FILE = os.path.join(LOG_DIR, datetime.now().strftime("%m%d%Y") + ".log")
-RESTART_INTERVAL = 24 * 60 * 60  # 24 hours in seconds / 24 tundi sekundites
+LOG_FILE: Optional[str] = None
 
-# Configure logging / Seadistage logimine
-# Get the root logger once at the module level / Hangi juurlogija üks kord mooduli tasemel
+CONFIG_ERROR_RETRY_SECONDS = 60
+ANNOUNCEMENT_TIMEOUT_SECONDS = 300
+
+# Configure root logger and common formatter (file handlers are attached at runtime)
 logger = logging.getLogger()
-# Set the root logger level. This is important for messages to be passed to handlers. / Määra juurlogija tase. See on oluline, et sõnumid jõuaksid halduriteni.
-logger.setLevel(logging.INFO) 
-# Define a common log formatter / Määra ühine logivormindaja
-log_formatter = logging.Formatter('%(asctime)s %(levelname)s:%(message)s')
+logger.setLevel(logging.INFO)
+log_formatter = logging.Formatter("%(asctime)s %(levelname)s:%(message)s")
 
-def setup_logging():
-    """
-    Configures file logging. Removes old file handlers and adds a new one
-    for the current day's log file. Ensures logs are written to a new file
-    when the date changes.
 
-    Seadistab failipõhise logimise. Eemaldab vanad failihaldurid ja lisab uue
-    praeguse päeva logifaili jaoks. Tagab, et logid kirjutatakse uude faili,
-    kui kuupäev muutub.
-    """
-    global LOG_FILE # To update the global LOG_FILE variable's value / Globaalse LOG_FILE muutuja väärtuse uuendamiseks
+def setup_logging(log_dir: Optional[str] = None, now: Optional[datetime] = None) -> str:
+    """Configure daily file logging, rotating out any previous FileHandlers."""
+    global LOG_FILE
 
-    current_log_filename = os.path.join(LOG_DIR, datetime.now().strftime("%m%d%Y") + ".log")
+    target_dir = log_dir or LOG_DIR
+    os.makedirs(target_dir, exist_ok=True)
 
-    # Remove any existing FileHandlers from the root logger / Eemalda kõik olemasolevad FileHandlerid juurlogijast
-    # Iterate over a copy of logger.handlers list to allow modification / Itereeri logger.handlers nimekirja koopia üle, et võimaldada muutmist
-    for handler in logger.handlers[:]: 
+    current_dt = now or datetime.now()
+    current_log_filename = os.path.join(target_dir, current_dt.strftime("%m%d%Y") + ".log")
+
+    for handler in logger.handlers[:]:
         if isinstance(handler, logging.FileHandler):
-            # Using print for this critical step, as logging might be in transition. / Kasuta printi selle kriitilise sammu jaoks, kuna logimine võib olla ülemineku faasis.
-            print(f"Attempting to close and remove old log handler for: {handler.baseFilename}")
             handler.close()
             logger.removeHandler(handler)
-            print(f"Successfully closed and removed old log handler for: {handler.baseFilename}")
 
-    # Add the new FileHandler for the current day / Lisa uus FileHandler praeguse päeva jaoks
-    file_handler = logging.FileHandler(current_log_filename)
+    file_handler = logging.FileHandler(current_log_filename, encoding="utf-8")
     file_handler.setFormatter(log_formatter)
     logger.addHandler(file_handler)
-    
-    # Update the global LOG_FILE variable to the new path / Uuenda globaalne LOG_FILE muutuja uue failiteega
+
     LOG_FILE = current_log_filename
-    
-    # Log confirmation to the new log file. This message is crucial for confirming the switch. / Logi kinnitus uude logifaili. See sõnum on lülituse kinnitamiseks ülioluline.
-    logging.info(f"Logging setup/reconfigured. Now logging to: {LOG_FILE}")
+    logging.info("Logging setup/reconfigured. Now logging to: %s", LOG_FILE)
+    return current_log_filename
 
 
-# Initial call to set up logging when the script starts. / Esmane logimise seadistamise kutse skripti käivitamisel.
-# This replaces the old setup_logging() call at the module level.
-setup_logging()
-
-def log_memory_usage(enabled=False):
-    if not enabled:
+def log_memory_usage(enabled: bool = False) -> None:
+    """Log peak process resident set size (RSS) when enabled on Unix systems."""
+    if not enabled or resource is None:
         return
     try:
         usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        # Linux returns ru_maxrss in kilobytes.
-        logging.info(f"Memory Usage (RSS): {usage} KB")
-    except Exception as e:
-        logging.error(f"Failed to log memory usage: {e}")
+        logging.info("Memory Usage (RSS): %s KB", usage)
+    except Exception as exc:
+        logging.error("Failed to log memory usage: %s", exc)
+
 
 class RadioPlayer:
-    def __init__(self, audio_device_name):
+    """Manages a persistent VLC instance and background/announcement playback."""
+
+    def __init__(self, audio_device_name: Optional[str]) -> None:
         self.audio_device_name = audio_device_name
         self.instance = None
         self.player = None
         self.current_volume = 100
         self._init_vlc()
 
-    def _init_vlc(self):
-        # Release existing resources if any
+    def _init_vlc(self) -> None:
+        """Initialize (or reinitialize) the underlying VLC instance and media player."""
         if self.player:
             self.player.release()
             self.player = None
@@ -97,140 +89,286 @@ class RadioPlayer:
             self.instance.release()
             self.instance = None
 
-        args = ['--aout=alsa']
+        args = ["--aout=alsa"]
         if self.audio_device_name:
-             args.append(f'--alsa-audio-device={self.audio_device_name}')
+            args.append(f"--alsa-audio-device={self.audio_device_name}")
         else:
-             logging.warning("No audio device provided to RadioPlayer, using default device.")
+            logging.warning("No audio device provided to RadioPlayer, using default device.")
 
         try:
             self.instance = vlc.Instance(*args)
             self.player = self.instance.media_player_new()
-            logging.info(f"Initialized VLC Instance with device: {self.audio_device_name}")
-        except Exception as e:
-             logging.error(f"Failed to initialize VLC: {e}")
+            logging.info("Initialized VLC Instance with device: %s", self.audio_device_name)
+        except Exception as exc:
+            logging.error("Failed to initialize VLC: %s", exc)
 
-    def play_file(self, file_path, volume=None):
+    def play_file(self, file_path: str, volume: Optional[int] = None) -> bool:
+        """Start playing a background audio file and return whether playback started."""
         if not self.instance or not self.player:
-             logging.error("VLC not initialized, cannot play.")
-             return
+            logging.error("VLC not initialized, cannot play.")
+            return False
 
         if not os.path.exists(file_path):
-            logging.error(f"File not found: {file_path}")
-            return
+            logging.error("File not found: %s", file_path)
+            return False
 
         if volume is not None:
-             self.current_volume = volume
+            self.current_volume = volume
 
         media = self.instance.media_new(file_path)
-        self.player.set_media(media)
-        self.player.audio_set_volume(self.current_volume)
-        self.player.play()
-        logging.info(f"Started playing {file_path} with volume {self.current_volume}.")
+        try:
+            self.player.set_media(media)
+        finally:
+            if hasattr(media, "release"):
+                media.release()
 
-    def stop(self):
+        self.player.audio_set_volume(self.current_volume)
+        result = self.player.play()
+        if result == -1:
+            logging.error("VLC failed to start playback for %s.", file_path)
+            return False
+
+        logging.info("Started playing %s with volume %s.", file_path, self.current_volume)
+        return True
+
+    def stop(self) -> None:
+        """Stop background playback."""
         if self.player:
             self.player.stop()
             logging.info("Stopped playback.")
 
-    def set_volume(self, volume):
+    def set_volume(self, volume: int) -> None:
+        """Set playback volume for the background media player."""
         self.current_volume = volume
         if self.player:
             self.player.audio_set_volume(volume)
 
     def get_state(self):
+        """Return current VLC player state, or NothingSpecial if uninitialized."""
         if self.player:
             return self.player.get_state()
         return vlc.State.NothingSpecial
 
-    def play_announcement(self, file_path):
+    def play_announcement(self, file_path: str, timeout: float = ANNOUNCEMENT_TIMEOUT_SECONDS) -> bool:
+        """Play a one-shot announcement safely with error and timeout guards."""
         if not self.instance:
-            return
+            logging.error("VLC instance not initialized, cannot play announcement.")
+            return False
 
         if not os.path.exists(file_path):
-            logging.error(f"Announcement file not found: {file_path}")
-            return
+            logging.error("Announcement file not found: %s", file_path)
+            return False
 
-        # Create a temporary player from the same instance
         temp_player = self.instance.media_player_new()
         media = self.instance.media_new(file_path)
-        temp_player.set_media(media)
-        temp_player.audio_set_volume(100)
-        temp_player.play()
-        logging.info(f"Playing announcement: {file_path}")
+        try:
+            temp_player.set_media(media)
+        finally:
+            if hasattr(media, "release"):
+                media.release()
 
-        while temp_player.get_state() != vlc.State.Ended:
-            time.sleep(0.5)
+        try:
+            temp_player.audio_set_volume(100)
+            if temp_player.play() == -1:
+                logging.error("Failed to start announcement playback: %s", file_path)
+                return False
 
-        temp_player.stop()
-        temp_player.release()
-        logging.info("Announcement finished.")
+            logging.info("Playing announcement: %s", file_path)
+            now_mono = time.monotonic()
+            deadline = now_mono + timeout
+            start_deadline = now_mono + min(10.0, timeout)
+            started = False
 
-    def update_device(self, new_device_name):
-        if new_device_name != self.audio_device_name:
-            logging.info(f"Audio device changed from {self.audio_device_name} to {new_device_name}. Reinitializing VLC.")
-            self.audio_device_name = new_device_name
-            self.stop()
-            self._init_vlc()
-            return True
-        return False
+            while True:
+                state = temp_player.get_state()
+                if state in (vlc.State.Playing, vlc.State.Buffering):
+                    started = True
 
-# Function to load configuration file / Funktsioon konfiguratsioonifaili laadimiseks
-def load_config(file_path):
+                if state == vlc.State.Ended:
+                    logging.info("Announcement finished.")
+                    return True
+
+                if state == vlc.State.Error:
+                    logging.error("Announcement playback error for: %s", file_path)
+                    return False
+
+                now_mono = time.monotonic()
+                if state == vlc.State.Stopped:
+                    if started:
+                        logging.info("Announcement finished (stopped after playback).")
+                        return True
+                    if now_mono >= start_deadline:
+                        logging.error("Announcement stopped before starting: %s", file_path)
+                        return False
+
+                if state == vlc.State.NothingSpecial and now_mono >= start_deadline:
+                    logging.error("Announcement did not start in time: %s", file_path)
+                    return False
+
+                if now_mono >= deadline:
+                    logging.error("Announcement timed out after %ss: %s", timeout, file_path)
+                    return False
+
+                time.sleep(0.5)
+        finally:
+            temp_player.stop()
+            temp_player.release()
+
+    def release(self) -> None:
+        """Stop playback and release all VLC player and instance resources."""
+        if self.player:
+            self.player.stop()
+            self.player.release()
+            self.player = None
+        if self.instance:
+            self.instance.release()
+            self.instance = None
+        logging.info("Released VLC resources.")
+
+
+def parse_time_native(value) -> dt_time:
+    """Parse native TOML time/datetime objects or 'HH:MM[:SS]' strings into datetime.time."""
+    if isinstance(value, datetime):
+        return value.time().replace(microsecond=0)
+    if isinstance(value, dt_time):
+        return value.replace(microsecond=0)
+    if isinstance(value, str):
+        cleaned = value.strip()
+        for fmt in ("%H:%M:%S", "%H:%M"):
+            try:
+                return datetime.strptime(cleaned, fmt).time()
+            except ValueError:
+                continue
+    raise ValueError(f"Unsupported time format: {value!r}")
+
+
+def normalize_time_key(key) -> str:
+    """Normalize an announcement schedule key into 'HH:MM' format."""
+    return parse_time_native(key).strftime("%H:%M")
+
+
+def load_config(file_path: str) -> Optional[dict]:
+    """Load and validate configuration from a TOML file."""
+    required_keys = (
+        "default_open_time",
+        "default_close_time",
+        "time_before_opening",
+        "time_after_closing",
+        "config_check_interval",
+    )
     try:
-        with open(file_path, 'r', encoding='utf-8') as f:
-            config = toml.load(f)
+        with open(file_path, "rb") as f:
+            config = tomllib.load(f)
+
+        missing = [key for key in required_keys if key not in config]
+        if missing:
+            raise ValueError(f"Missing required configuration keys: {', '.join(missing)}")
+
+        parse_time_native(config["default_open_time"])
+        parse_time_native(config["default_close_time"])
+
+        interval = config["config_check_interval"]
+        if isinstance(interval, bool) or not isinstance(interval, (int, float)) or interval <= 0:
+            raise ValueError(f"config_check_interval must be a positive number, got {interval!r}")
+
+        for offset_key in ("time_before_opening", "time_after_closing"):
+            offset_val = config[offset_key]
+            if isinstance(offset_val, bool) or not isinstance(offset_val, (int, float)):
+                raise ValueError(f"{offset_key} must be a number, got {offset_val!r}")
+
         logging.info("Configuration file loaded successfully.")
         return config
-    except Exception as e:
-        logging.error(f"Error loading configuration file: {e}")
+    except Exception as exc:
+        logging.error("Error loading configuration file %s: %s", file_path, exc)
         return None
 
-# Function to get current time / Funktsioon praeguse aja saamiseks
-def get_current_time():
+
+def get_current_time() -> dt_time:
+    """Return the current local wall-clock time without microseconds."""
     return datetime.now().replace(microsecond=0).time()
 
-# Function to determine today's schedule / Funktsioon tänase ajakava määramiseks
-def get_today_schedule(config):
-    default_open_time = config['default_open_time']
-    default_close_time = config['default_close_time']
-    today = datetime.today().strftime('%A').lower()  # Get today's day name / Saate tänase päeva nime
 
-    schedule = config['weekly_schedule'].get(today, {})
-    open_time = schedule.get('open_time', default_open_time)
-    close_time = schedule.get('close_time', default_close_time)
+def get_today_schedule(config: dict, now: Optional[datetime] = None) -> tuple[dt_time, dt_time]:
+    """Return parsed (open_time, close_time) for the weekday of 'now'."""
+    current_dt = now or datetime.now()
+    today = current_dt.strftime("%A").lower()
 
-    return open_time, close_time
+    default_open_time = config["default_open_time"]
+    default_close_time = config["default_close_time"]
 
-# Function to determine today's announcements / Funktsioon tänaste teadaannete määramiseks
-def get_today_announcements(config):
-    default_announcements = config.get('default_announcements', {})
-    today = datetime.today().strftime('%A').lower()  # Get today's day name / Saate tänase päeva nime
+    weekly_schedule = config.get("weekly_schedule", {})
+    day_schedule = weekly_schedule.get(today, {}) if isinstance(weekly_schedule, dict) else {}
+    if not isinstance(day_schedule, dict):
+        day_schedule = {}
 
-    announcements = config.get('announcements', {}).get(today, default_announcements)
-    if not announcements:
-        announcements = default_announcements
-    return announcements
+    open_raw = day_schedule.get("open_time", default_open_time)
+    close_raw = day_schedule.get("close_time", default_close_time)
+    return parse_time_native(open_raw), parse_time_native(close_raw)
 
-# Function to check if the current time is between two times / Funktsioon kontrollimaks, kas praegune aeg on kahe aja vahel
-def is_time_between(begin_time, end_time, check_time=None):
-    check_time = check_time or get_current_time()
-    if begin_time < end_time:
-        return check_time >= begin_time and check_time <= end_time
-    else:  # When the time period spans midnight / Kui ajavahemik ületab südaöö
-        return check_time >= begin_time or check_time <= end_time
+
+def get_today_announcements(config: dict, now: Optional[datetime] = None) -> dict[str, str]:
+    """Return normalized {'HH:MM': filepath} announcements for the weekday of 'now'."""
+    current_dt = now or datetime.now()
+    today = current_dt.strftime("%A").lower()
+
+    default_announcements = config.get("default_announcements", {})
+    if not isinstance(default_announcements, dict):
+        default_announcements = {}
+
+    all_announcements = config.get("announcements", {})
+    day_announcements = all_announcements.get(today) if isinstance(all_announcements, dict) else None
+    raw_announcements = day_announcements if day_announcements else default_announcements
+
+    normalized: dict[str, str] = {}
+    if not isinstance(raw_announcements, dict):
+        return normalized
+
+    for time_key, file_path in raw_announcements.items():
+        try:
+            normalized_key = normalize_time_key(time_key)
+        except ValueError:
+            logging.warning("Skipping invalid announcement time key %r.", time_key)
+            continue
+        normalized[normalized_key] = str(file_path)
+
+    return normalized
+
+
+def compute_daily_schedule(
+    config: dict, now: Optional[datetime] = None
+) -> tuple[dt_time, dt_time, dict[str, str]]:
+    """Compute (start_time, end_time, announcements) for the date of 'now'."""
+    current_dt = now or datetime.now()
+    open_time, close_time = get_today_schedule(config, now=current_dt)
+    time_before_opening = config["time_before_opening"]
+    time_after_closing = config["time_after_closing"]
+
+    start_time = (
+        datetime.combine(current_dt.date(), open_time) - timedelta(minutes=time_before_opening)
+    ).time()
+    end_time = (
+        datetime.combine(current_dt.date(), close_time) + timedelta(minutes=time_after_closing)
+    ).time()
+    announcements = get_today_announcements(config, now=current_dt)
+    return start_time, end_time, announcements
+
+
+def is_time_between(begin_time: dt_time, end_time: dt_time, check_time: Optional[dt_time] = None) -> bool:
+    """Return True if check_time lies within [begin_time, end_time], supporting midnight wrap."""
+    if check_time is None:
+        check_time = get_current_time()
+    if begin_time <= end_time:
+        return begin_time <= check_time <= end_time
+    return check_time >= begin_time or check_time <= end_time
+
 
 def detect_raspberry_pi_audio_device() -> Union[str, None]:
+    """Auto-detect an ALSA playback device for Raspberry Pi analog/headphone output."""
     logging.info("Attempting to auto-detect Raspberry Pi audio device...")
     try:
-        # Try parsing 'aplay -l' output
-        result = subprocess.run(['aplay', '-l'], capture_output=True, text=True, check=False)
+        result = subprocess.run(["aplay", "-l"], capture_output=True, text=True, check=False)
         if result.returncode == 0:
             lines = result.stdout.splitlines()
-            # Regex to find card number, device number, and description
-            # Example line: card 0: Headphones [bcm2835 Headphones], device 0: Headphones [Headphones]
-            # Or: card 0: bcm2835_alsa [bcm2835 ALSA], device 0: bcm2835 ALSA [bcm2835 ALSA]
-            # We are looking for hw:card,device
             device_pattern = re.compile(r"card (\d+): .*\[(.*)\].*device (\d+):")
 
             found_devices = []
@@ -238,288 +376,239 @@ def detect_raspberry_pi_audio_device() -> Union[str, None]:
                 match = device_pattern.search(line)
                 if match:
                     card_num = match.group(1)
-                    description = match.group(2).lower() # Full description in brackets
-                    device_num = match.group(3) # Device number for that card. Often 0 for primary.
+                    description = match.group(2).lower()
+                    device_num = match.group(3)
 
-                    # Check for keywords indicating analog/headphone output
-                    # Prioritize "Headphones". Also consider "Analogue", "Analog", "bcm2835 ALSA" (common for Pi).
-                    # Avoid HDMI if other options are present.
                     is_headphone = "headphones" in description
                     is_analog = "analog" in description or "analogue" in description
-                    is_bcm2835 = "bcm2835" in description # Often the Pi's general audio
+                    is_bcm2835 = "bcm2835" in description
                     is_hdmi = "hdmi" in description
 
                     if is_headphone or is_analog or (is_bcm2835 and not is_hdmi):
                         device_str = f"hw:{card_num},{device_num}"
-                        logging.info(f"Found potential device: {device_str} with description: {description}")
-                        # Prioritize "Headphones"
+                        logging.info("Found potential device: %s with description: %s", device_str, description)
                         if is_headphone:
-                            found_devices.insert(0, device_str) # Add to front
+                            found_devices.insert(0, device_str)
                         else:
                             found_devices.append(device_str)
 
             if found_devices:
-                selected_device = found_devices[0] # Take the best match
-                logging.info(f"Auto-detected audio device from 'aplay -l': {selected_device}")
+                selected_device = found_devices[0]
+                logging.info("Auto-detected audio device from 'aplay -l': %s", selected_device)
                 return selected_device
-
         else:
-            logging.warning(f"'aplay -l' command failed or returned non-zero exit code: {result.returncode}. Stderr: {result.stderr}")
+            logging.warning("'aplay -l' failed: %s. Stderr: %s", result.returncode, result.stderr)
 
     except FileNotFoundError:
         logging.warning("'aplay' command not found. Cannot auto-detect using 'aplay -l'.")
-    except Exception as e:
-        logging.error(f"Error during 'aplay -l' parsing: {e}")
+    except Exception as exc:
+        logging.error("Error during 'aplay -l' parsing: %s", exc)
 
-    # Fallback to common ALSA names if 'aplay -l' fails or yields no suitable device
-    logging.info("Falling back to trying common ALSA device names for Raspberry Pi.")
-    common_devices = ["hw:0,0", "hw:1,0"] # Common for headphone jack on different Pi models
+    logging.info("Falling back to checking common ALSA device nodes for Raspberry Pi.")
+    common_devices = ["hw:0,0", "hw:1,0"]
 
     for device in common_devices:
-        # device string format is "hw:X,Y". We need to check for /dev/snd/pcmCXDYp
         try:
-            parts = device.split(':')
+            parts = device.split(":")
             if len(parts) == 2:
-                card_device = parts[1].split(',')
+                card_device = parts[1].split(",")
                 if len(card_device) == 2:
-                    card = card_device[0]
-                    dev = card_device[1]
-                    # Check for playback device file existence
-                    # Standard ALSA device file: /dev/snd/pcmC{card}D{device}p (p for playback, c for capture)
-                    device_path = f"/dev/snd/pcmC{card}D{dev}p"
+                    device_path = f"/dev/snd/pcmC{card_device[0]}D{card_device[1]}p"
                     if os.path.exists(device_path):
-                        logging.info(f"Verified existence of fallback device: {device} (found {device_path})")
+                        logging.info("Verified existence of fallback device: %s (found %s)", device, device_path)
                         return device
-        except Exception as e:
-            logging.error(f"Error checking device existence for {device}: {e}")
+        except Exception as exc:
+            logging.error("Error checking fallback device %s: %s", device, exc)
 
     logging.warning("No common ALSA devices (hw:0,0 or hw:1,0) found via file check.")
-    return None # Return None to let RadioPlayer use system default
+    return None
 
-# Function to check if the configuration file content has changed / Funktsioon kontrollimaks, kas konfiguratsioonifaili sisu on muutunud
-def get_file_hash(file_path):
+
+def get_file_hash(file_path: str) -> str:
+    """Return the MD5 hex digest of a file's contents."""
     hasher = hashlib.md5()
-    with open(file_path, 'rb') as f:
-        buf = f.read()
-        hasher.update(buf)
+    with open(file_path, "rb") as f:
+        hasher.update(f.read())
     return hasher.hexdigest()
 
-# Function to load audio files from a folder / Funktsioon helifailide laadimiseks kaustast
-def load_audio_files(music_folder_path):
-    audio_files = []
+
+def resolve_music_folder(config: dict, working_dir: str = WORKING_DIR) -> Optional[str]:
+    """Resolve the background music folder from config (supporting relative paths) or default 'bgmusic'."""
+    configured = config.get("background_music_folder")
+    default_music_folder = os.path.join(working_dir, "bgmusic")
+
+    if isinstance(configured, str) and configured.strip():
+        candidate = os.path.expanduser(configured.strip())
+        if not os.path.isabs(candidate):
+            candidate = os.path.join(working_dir, candidate)
+        if os.path.isdir(candidate):
+            return candidate
+        logging.warning("Configured background_music_folder not found: %s. Falling back to default.", candidate)
+
+    if os.path.isdir(default_music_folder):
+        logging.info("Using default background music folder: %s", default_music_folder)
+        return default_music_folder
+
+    logging.warning("No valid music folder found. No background music will play.")
+    return None
+
+
+def load_audio_files(music_folder_path: str) -> list[str]:
+    """Return deterministically sorted .mp3 and .wav file paths inside music_folder_path."""
+    audio_files: list[str] = []
     if not os.path.isdir(music_folder_path):
-        logging.warning(f"Music folder not found: {music_folder_path}")
+        logging.warning("Music folder not found: %s", music_folder_path)
         return audio_files
-    for file in os.listdir(music_folder_path):
-        if file.lower().endswith(('.mp3', '.wav')):
-            audio_files.append(os.path.join(music_folder_path, file))
+
+    for file_name in sorted(os.listdir(music_folder_path), key=str.lower):
+        if file_name.lower().endswith((".mp3", ".wav")):
+            audio_files.append(os.path.join(music_folder_path, file_name))
+
     if not audio_files:
-        logging.warning(f"No audio files found in music folder: {music_folder_path}")
+        logging.warning("No audio files found in: %s", music_folder_path)
     else:
-        logging.info(f"Loaded audio files: {audio_files}")
+        logging.info("Loaded audio files: %s", audio_files)
     return audio_files
 
-# Main function / Põhifunktsioon
-def main():
-    config = load_config(CONFIG_PATH)  # Load the configuration file / Laadige konfiguratsioonifail
+
+def main() -> bool:
+    """Run the playback loop. Returns True on config reload, False on fatal config error."""
+    if not any(isinstance(handler, logging.FileHandler) for handler in logger.handlers):
+        setup_logging()
+
+    config = load_config(CONFIG_PATH)
     if config is None:
-        logging.error("Failed to load configuration. Exiting.")
-        return
+        logging.error("Failed to load configuration. Waiting before retry.")
+        return False
 
-    audio_device_from_config = config.get('audio_output_device')
-    audio_device = None # Initialize audio_device to None
-
-    if audio_device_from_config and audio_device_from_config.strip(): # Check if configured and not empty
+    audio_device_from_config = config.get("audio_output_device")
+    if isinstance(audio_device_from_config, str) and audio_device_from_config.strip():
         audio_device = audio_device_from_config.strip()
-        logging.info(f"Using audio output device from config file: {audio_device}")
+        logging.info("Using audio output device from config file: %s", audio_device)
     else:
-        if 'audio_output_device' in config: # Key exists but is empty or whitespace
-             logging.info("Audio output device is empty in config. Attempting auto-detection.")
-        else: # Key does not exist
-             logging.info("Audio output device not configured in config. Attempting auto-detection.")
+        logging.info("Audio output device not configured. Attempting auto-detection.")
+        audio_device = detect_raspberry_pi_audio_device()
 
-        detected_device = detect_raspberry_pi_audio_device()
-        if detected_device:
-            audio_device = detected_device
-            logging.info(f"Successfully auto-detected audio device: {audio_device}")
-        else:
-            logging.error("Auto-detection of audio device failed. No audio will be played. Please configure 'audio_output_device' in config.toml if you want audio output.")
-            # audio_device remains None
+    now_dt = datetime.now()
+    start_time, end_time, announcements = compute_daily_schedule(config, now=now_dt)
+    config_check_interval_seconds = float(config["config_check_interval"]) * 60.0
 
-    open_time_str, close_time_str = get_today_schedule(config)  # Get today's schedule / Saage tänane ajakava
-    open_time = datetime.strptime(open_time_str, "%H:%M").time()  # Get opening time / Saage avamisaeg
-    close_time = datetime.strptime(close_time_str, "%H:%M").time()  # Get closing time / Saage sulgemisaeg
-    time_before_opening = config['time_before_opening']
-    time_after_closing = config['time_after_closing']
-    config_check_interval = config['config_check_interval']
-    announcements = get_today_announcements(config)
+    logging.info("Initial schedule loaded: start time: %s, end time: %s", start_time, end_time)
+    logging.info("Today's announcements: %s", announcements)
 
-    # Calculate start and end times based on configuration / Arvutage konfiguratsiooni põhjal algus- ja lõpuaeg
-    start_time = (datetime.combine(datetime.now(), open_time) - timedelta(minutes=time_before_opening)).time()
-    end_time = (datetime.combine(datetime.now(), close_time) + timedelta(minutes=time_after_closing)).time()
-
-    logging.info(f"Initial schedule loaded: start time: {start_time}, end time: {end_time}")
-    logging.info(f"Today's announcements: {announcements}")
-
-    # 1. Start fresh logging
-    enable_memory_logging = config.get('enable_memory_logging', False)
+    enable_memory_logging = bool(config.get("enable_memory_logging", False))
     log_memory_usage(enable_memory_logging)
 
     last_hash = get_file_hash(CONFIG_PATH)
-    last_config_check_minute = -1
+    last_config_check = time.monotonic()
 
-    # Initialize RadioPlayer
+    music_folder = resolve_music_folder(config, working_dir=WORKING_DIR)
+    audio_files = load_audio_files(music_folder) if music_folder else []
+
     radio_player = RadioPlayer(audio_device)
-
-    last_announcement_time = None
-    audio_files = [] # Initialize empty list for audio files
+    last_announcement_time: Optional[str] = None
     file_index = 0
-    current_day = datetime.now().day
+    consecutive_errors = 0
+    current_date = now_dt.date()
 
-    # Determine music folder path
-    music_folder_path_config = config.get('background_music_folder')
-    default_music_folder = os.path.join(WORKING_DIR, "bgmusic")
+    try:
+        while True:
+            now_dt = datetime.now()
+            now = now_dt.replace(microsecond=0).time()
+            now_str = now.strftime("%H:%M")
 
-    if music_folder_path_config and os.path.isdir(music_folder_path_config):
-        audio_files = load_audio_files(music_folder_path_config)
-    elif os.path.isdir(default_music_folder):
-        logging.info(f"No valid 'background_music_folder' in config, using default: {default_music_folder}")
-        audio_files = load_audio_files(default_music_folder)
-    else:
-        logging.warning("No background music folder specified in config and default 'bgmusic' folder not found. No background music will be played.")
+            # Roll over logs, operating schedule, and announcements at midnight
+            if now_dt.date() != current_date:
+                setup_logging(now=now_dt)
+                current_date = now_dt.date()
+                start_time, end_time, announcements = compute_daily_schedule(config, now=now_dt)
+                last_announcement_time = None
+                logging.info(
+                    "Day changed (%s). Updated schedule: start=%s, end=%s, announcements=%s",
+                    current_date.isoformat(),
+                    start_time,
+                    end_time,
+                    announcements,
+                )
 
-    while True:
-        now = get_current_time()  # Get the current time / Saage praegune aeg
-        now_str = now.strftime("%H:%M")
-        new_day = datetime.now().day
-        
-        # Create a new log file if the day has changed
-        if new_day != current_day:
-            setup_logging()
-            current_day = new_day
-            logging.info(f"Day changed. Log file updated to: {LOG_FILE}")
+            # Check for scheduled announcements
+            if now_str in announcements and last_announcement_time != now_str:
+                announcement_file = os.path.expanduser(announcements[now_str])
+                if not os.path.isabs(announcement_file):
+                    announcement_file = os.path.join(WORKING_DIR, announcement_file)
 
-        # Check for announcements / Kontrollige teadaandeid
-        if now_str in announcements:
-            announcement_file = announcements[now_str]
-            if last_announcement_time != now_str:
-                logging.info(f"Playing announcement: {announcement_file} at {now_str}")
-
-                radio_player.set_volume(20)  # Reduce background music volume / Vähendage taustamuusika helitugevust
-
-                # Ensure full path is used for announcements
-                announcement_path = os.path.join(WORKING_DIR, announcement_file)
-                radio_player.play_announcement(announcement_path)
-
-                radio_player.set_volume(100)  # Restore background music volume / Taastage taustamuusika helitugevus
-
+                logging.info("Playing announcement: %s at %s", announcement_file, now_str)
+                radio_player.set_volume(20)
+                try:
+                    radio_player.play_announcement(announcement_file)
+                finally:
+                    radio_player.set_volume(100)
                 last_announcement_time = now_str
 
-        # Play background music / Mängige taustamuusikat
-        if audio_files: # Only attempt to play if there are audio files loaded
-            if is_time_between(start_time, end_time):
-                state = radio_player.get_state()
-                if state == vlc.State.Ended:
-                    logging.info(f"Finished playing {audio_files[file_index]}.")
-                    file_index = (file_index + 1) % len(audio_files)
-                    radio_player.play_file(audio_files[file_index])
-                    # 2. Logged after every audio file switch.
-                    log_memory_usage(enable_memory_logging)
-                elif state == vlc.State.NothingSpecial or state == vlc.State.Stopped:
-                    logging.info("Within time window, starting playback.")
-                    radio_player.play_file(audio_files[file_index])
-                    # 2. Logged after every audio file switch (initial start).
-                    log_memory_usage(enable_memory_logging)
+            # Manage background music playback
+            if audio_files:
+                if is_time_between(start_time, end_time, check_time=now):
+                    state = radio_player.get_state()
+                    if state == vlc.State.Ended:
+                        logging.info("Finished playing %s.", audio_files[file_index])
+                        file_index = (file_index + 1) % len(audio_files)
+                        consecutive_errors = 0
+                        radio_player.play_file(audio_files[file_index])
+                        log_memory_usage(enable_memory_logging)
+                    elif state == vlc.State.Error:
+                        logging.error("Playback error on %s. Advancing to next track.", audio_files[file_index])
+                        file_index = (file_index + 1) % len(audio_files)
+                        consecutive_errors += 1
+                        if consecutive_errors >= len(audio_files):
+                            logging.error("All tracks encountered playback errors; pausing briefly before retry.")
+                            time.sleep(5)
+                            consecutive_errors = 0
+                        radio_player.play_file(audio_files[file_index])
+                        log_memory_usage(enable_memory_logging)
+                    elif state in (vlc.State.NothingSpecial, vlc.State.Stopped):
+                        logging.info("Within time window, starting playback.")
+                        radio_player.play_file(audio_files[file_index])
+                        log_memory_usage(enable_memory_logging)
+                    elif state == vlc.State.Playing:
+                        consecutive_errors = 0
+                else:
+                    if radio_player.get_state() not in (vlc.State.Stopped, vlc.State.NothingSpecial):
+                        radio_player.stop()
+                        log_memory_usage(enable_memory_logging)
             else:
-                state = radio_player.get_state()
-                if state != vlc.State.Stopped and state != vlc.State.NothingSpecial:
-                     radio_player.stop()
-                     # 3. Logged in every end of day when script stops playing.
-                     log_memory_usage(enable_memory_logging)
-        else: # No audio files loaded
-            state = radio_player.get_state()
-            if state != vlc.State.Stopped and state != vlc.State.NothingSpecial:
-                 radio_player.stop()
-                 # 3. Logged in every end of day when script stops playing.
-                 log_memory_usage(enable_memory_logging)
-
-        # Check if the configuration file content has changed at specified intervals / Kontrollige, kas konfiguratsioonifaili sisu on muutunud määratud intervallidega
-        current_minute = datetime.now().minute
-        if (datetime.now() - timedelta(minutes=config_check_interval)).minute % config_check_interval == 0 and current_minute != last_config_check_minute:
-            last_config_check_minute = current_minute
-            current_hash = get_file_hash(CONFIG_PATH)
-
-            if current_hash != last_hash:
-                config = load_config(CONFIG_PATH)  # Load the updated configuration file / Laadige uuendatud konfiguratsioonifail
-                if config is None:
-                    logging.error("Failed to load updated configuration. Exiting.")
-                    return
-
-                open_time_str, close_time_str = get_today_schedule(config)  # Get today's schedule / Saage tänane ajakava
-                open_time = datetime.strptime(open_time_str, "%H:%M").time()
-                close_time = datetime.strptime(close_time_str, "%H:%M").time()
-                time_before_opening = config['time_before_opening']
-                time_after_closing = config['time_after_closing']
-                config_check_interval = config['config_check_interval']
-                enable_memory_logging = config.get('enable_memory_logging', False) # Update memory logging setting
-                announcements = get_today_announcements(config)
-                start_time = (datetime.combine(datetime.now(), open_time) - timedelta(minutes=time_before_opening)).time()
-                end_time = (datetime.combine(datetime.now(), close_time) + timedelta(minutes=time_after_closing)).time()
-                last_hash = current_hash
-                logging.info(f"Reloaded updated config file: start time: {start_time}, end time: {end_time}")
-                logging.info(f"Today's announcements: {announcements}")
-                
-                # Check for audio device change
-                audio_device_from_config = config.get('audio_output_device')
-                new_audio_device = audio_device
-
-                if audio_device_from_config and audio_device_from_config.strip():
-                    new_audio_device = audio_device_from_config.strip()
-                else:
-                    # Auto detect again if not in config?
-                    # Original code didn't auto-detect again unless it was starting up, but logically we should if we want to support switching to auto-detect.
-                    # For safety, let's just stick to config value if present.
-                    # If empty in config, we might want to auto-detect.
-                    if 'audio_output_device' in config and not config['audio_output_device']:
-                         detected = detect_raspberry_pi_audio_device()
-                         if detected:
-                             new_audio_device = detected
-
-                # Update device in player
-                if radio_player.update_device(new_audio_device):
-                    audio_device = new_audio_device
-
-                # Reload audio files based on new config
-                music_folder_path_config = config.get('background_music_folder')
-                if music_folder_path_config and os.path.isdir(music_folder_path_config):
-                    audio_files = load_audio_files(music_folder_path_config)
-                elif os.path.isdir(default_music_folder):
-                    logging.info(f"No valid 'background_music_folder' in config, using default: {default_music_folder}")
-                    audio_files = load_audio_files(default_music_folder)
-                else:
-                    logging.warning("No background music folder specified in config and default 'bgmusic' folder not found after config reload. No background music will be played.")
-                    audio_files = [] # Ensure audio_files is empty
-
-                # Check if we should be playing music / Kontrollige, kas peaksime muusikat mängima
-                if audio_files:
-                    if is_time_between(start_time, end_time):
-                        state = radio_player.get_state()
-                        if state == vlc.State.NothingSpecial or state == vlc.State.Stopped or state == vlc.State.Ended:
-                             logging.info("Config file changed and within time window, starting/restarting playback.")
-                             file_index = 0
-                             radio_player.play_file(audio_files[file_index])
-                    else:
-                         radio_player.stop()
-                else: # No audio files after config reload
+                if radio_player.get_state() not in (vlc.State.Stopped, vlc.State.NothingSpecial):
                     radio_player.stop()
+                    log_memory_usage(enable_memory_logging)
 
-        time.sleep(1)  # Check frequently for state changes / Kontrollige sageli olekumuutusi
+            # Check configuration file for changes at the configured monotonic interval
+            now_mono = time.monotonic()
+            if now_mono - last_config_check >= config_check_interval_seconds:
+                last_config_check = now_mono
+                try:
+                    current_hash = get_file_hash(CONFIG_PATH)
+                except OSError as exc:
+                    logging.warning("Unable to read config file hash: %s", exc)
+                else:
+                    if current_hash != last_hash:
+                        logging.info("Configuration change detected. Reloading main logic.")
+                        return True
+
+            time.sleep(1)
+    finally:
+        radio_player.release()
+
 
 if __name__ == "__main__":
+    setup_logging()
     logging.info("Starting the script.")
     while True:
         try:
-            main()  # Run the main function / Käivitage põhifunktsioon
-        except Exception as e:
-            logging.error(f"Error: {e}")  # Log any errors / Logige kõik vead
-            time.sleep(60)  # Wait before restarting in case of error / Oodake enne uuesti käivitamist vea korral
+            should_reload_immediately = main()
+            if not should_reload_immediately:
+                time.sleep(CONFIG_ERROR_RETRY_SECONDS)
+        except KeyboardInterrupt:
+            logging.info("Received KeyboardInterrupt, shutting down.")
+            break
+        except Exception:
+            logging.exception("Unexpected error in main loop")
+            time.sleep(CONFIG_ERROR_RETRY_SECONDS)
