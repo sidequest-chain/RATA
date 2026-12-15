@@ -20,8 +20,22 @@ except ImportError:
 
 import vlc
 
+def resolve_working_dir(script_path: Optional[str] = None, env: Optional[dict] = None) -> str:
+    """Resolve working directory: RATA_DIR env -> script directory (if config.toml exists) -> ~/Radio."""
+    env_map = os.environ if env is None else env
+    env_dir = env_map.get("RATA_DIR")
+    if isinstance(env_dir, str) and env_dir.strip():
+        return os.path.abspath(os.path.expanduser(env_dir.strip()))
+
+    script_dir = os.path.dirname(os.path.abspath(script_path or __file__))
+    if os.path.isfile(os.path.join(script_dir, "config.toml")):
+        return script_dir
+
+    return os.path.abspath(os.path.expanduser("~/Radio"))
+
+
 # Working directories and file paths
-WORKING_DIR = os.path.expanduser("~/Radio")
+WORKING_DIR = resolve_working_dir()
 CONFIG_PATH = os.path.join(WORKING_DIR, "config.toml")
 LOG_DIR = os.path.join(WORKING_DIR, "logs")
 LOG_FILE: Optional[str] = None

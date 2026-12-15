@@ -199,6 +199,42 @@ close_time = "18:30"
 
 
 class TestFilesAndAudioDevice(unittest.TestCase):
+    def test_resolve_working_dir_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = os.path.join(tmp, "custom_rata")
+            env_dir = os.path.join(tmp, "env_rata")
+            no_cfg_dir = os.path.join(tmp, "no_cfg")
+            os.makedirs(app_dir)
+            os.makedirs(env_dir)
+            os.makedirs(no_cfg_dir)
+
+            script_in_app = os.path.join(app_dir, "play_audio.py")
+            with open(os.path.join(app_dir, "config.toml"), "w", encoding="utf-8") as f:
+                f.write("config_check_interval = 120\n")
+
+            # 1. RATA_DIR environment override (supports ~ expansion)
+            with mock.patch.dict(os.environ, {"USERPROFILE": tmp, "HOME": tmp}, clear=False):
+                self.assertEqual(
+                    play_audio.resolve_working_dir(script_path=script_in_app, env={"RATA_DIR": "~/env_rata"}),
+                    os.path.abspath(env_dir),
+                )
+
+            # 2. Adjacent config.toml alongside play_audio.py
+            self.assertEqual(
+                play_audio.resolve_working_dir(script_path=script_in_app, env={}),
+                os.path.abspath(app_dir),
+            )
+
+            # 3. Fallback to ~/Radio when neither RATA_DIR nor adjacent config.toml exists
+            with mock.patch.dict(os.environ, {"USERPROFILE": tmp, "HOME": tmp}, clear=False):
+                self.assertEqual(
+                    play_audio.resolve_working_dir(
+                        script_path=os.path.join(no_cfg_dir, "play_audio.py"),
+                        env={},
+                    ),
+                    os.path.join(tmp, "Radio"),
+                )
+
     def test_resolve_music_folder_relative_absolute_and_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             bg_default = os.path.join(tmp, "bgmusic")

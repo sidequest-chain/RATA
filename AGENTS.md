@@ -44,6 +44,8 @@ Never violate the following invariants:
    * Missing or malformed `config.toml` must pause (`CONFIG_ERROR_RETRY_SECONDS`) before retrying so a broken config never causes 100% CPU usage or fills the SD card with logs.
 7. **Cross-Platform Testability:**
    * Guard Unix-only modules (`resource`) and avoid filesystem/logging side effects at module import time so `unittest` suites run cleanly on both Windows and Linux.
+8. **User- and Path-Agnostic Working Directory Resolution:**
+   * Resolve `WORKING_DIR` via `resolve_working_dir()` in order `RATA_DIR` environment variable -> directory containing `play_audio.py` (when `config.toml` exists alongside it) -> `~/Radio`, avoiding hardcoded usernames such as `pi`.
 
 ---
 
@@ -61,10 +63,12 @@ Never violate the following invariants:
 | File | Purpose |
 | :--- | :--- |
 | `play_audio.py` | Main daemon: VLC player wrapper, ALSA device detection, schedule/announcement loop, config reload, daily logging. |
+| `install_service.sh` | Idempotent `systemd` installer that detects target non-root user and script directory, checks/installs `apt` dependencies, and configures `radio.service`. |
 | `config.toml` | Default TOML v1.0.0 configuration template for audio output, music folder, schedule, and announcements. |
 | `readme.md` | Installation, audio device detection, configuration, `systemd` service setup, and testing documentation. |
 | `tests/test_play_audio.py` | Unit and integration tests (with mocked VLC) covering scheduling, error handling, reloads, and rollover. |
 | `AGENTS.md` | Repository directives, architectural invariants, and verification checklist for AI agents and developers. |
+| `.gitattributes` | Line-ending enforcement (`*.sh` kept as LF for Linux compatibility). |
 | `LICENSE` | EUPL 1.2 license text. |
 
 ---
