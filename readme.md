@@ -1,6 +1,12 @@
 # RATA (Retail Audio Timing Application)
 
-RATA is a Python daemon for Raspberry Pi that plays looping background audio during configured store hours and triggers scheduled audio announcements with automatic volume ducking. It runs unattended via `systemd`, rotates daily log files and weekday schedules at midnight, and reloads `config.toml` changes at a configurable interval.
+Look, if you need simple background music and announcements in your shop, and you've got a Raspberry Pi lying around, RATA is basically that script that just... does it. No fancy frills, no complex setups (at least for the technical people). You tell it what music to play, when to make an announcement, and it just runs in the background.
+
+It's built with the idea that if something works reliably, you stick with it. You set it up, forget about it, and your customers get their tunes and timely messages. It's especially handy for smaller places that don't need expensive, over-engineered sound systems.
+
+As an IT technician myself, I use this exact script across a chain of stores. It perfectly fulfills its purpose as a low-cost solution that simply works, which means management doesn't have a reason to complain. It's the kind of practical tool that solves a problem without creating new ones.
+
+**Development style:** This project gets updates when the developer either feels like adding something new, or more importantly, when there's an actual need to make it work with newer systems or fix something. It's not on a strict release schedule, but it gets the job done.
 
 ## Index
 
