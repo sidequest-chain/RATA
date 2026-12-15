@@ -6,6 +6,7 @@ SERVICE_PATH="/etc/systemd/system/${SERVICE_NAME}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 
 INSTALL_DEPS=false
+INSTALL_DEPS_FULL=false
 START_SERVICE=true
 EXPLICIT_USER=""
 
@@ -17,13 +18,16 @@ Install and configure RATA as a systemd service (radio.service).
 Automatically detects the script directory and target non-root user.
 
 Options:
-  --install-deps   Install vlc, python3-vlc, and alsa-utils via apt-get
-  --no-start       Enable the service without starting/restarting it now
-  -h, --help       Show this help message
+  --install-deps       Install headless audio dependencies via apt-get:
+                       vlc-bin, vlc-plugin-base, python3-vlc, alsa-utils
+                       (uses --no-install-recommends to skip GUI/X11 packages)
+  --install-deps-full  Install full desktop vlc, python3-vlc, and alsa-utils
+  --no-start           Enable the service without starting/restarting it now
+  -h, --help           Show this help message
 
 Arguments:
-  USERNAME         Optional system user to run radio.service as
-                   (defaults to $SUDO_USER if invoked via sudo, else current user)
+  USERNAME             Optional system user to run radio.service as
+                       (defaults to $SUDO_USER if invoked via sudo, else current user)
 EOF
 }
 
@@ -31,6 +35,10 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --install-deps)
             INSTALL_DEPS=true
+            shift
+            ;;
+        --install-deps-full)
+            INSTALL_DEPS_FULL=true
             shift
             ;;
         --no-start)
@@ -105,14 +113,23 @@ if [[ ! -d "$BGMUSIC_DIR" ]]; then
     fi
 fi
 
-if [[ "$INSTALL_DEPS" == true ]]; then
-    echo "Installing system dependencies (vlc, python3-vlc, alsa-utils)..."
+if [[ "$INSTALL_DEPS_FULL" == true ]]; then
+    echo "Installing full system dependencies (vlc, python3-vlc, alsa-utils)..."
     $SUDO apt-get update
     $SUDO apt-get install -y vlc python3-vlc alsa-utils
+elif [[ "$INSTALL_DEPS" == true ]]; then
+    echo "Installing headless system dependencies (vlc-bin, vlc-plugin-base, python3-vlc, alsa-utils)..."
+    $SUDO apt-get update
+    $SUDO apt-get install -y --no-install-recommends vlc-bin vlc-plugin-base python3-vlc alsa-utils
 else
     missing_deps=()
-    if ! command -v vlc >/dev/null 2>&1; then
-        missing_deps+=("vlc")
+    if ! command -v cvlc >/dev/null 2>&1 && ! command -v vlc >/dev/null 2>&1; then
+        missing_deps+=("vlc-bin")
+    fi
+    if command -v dpkg-query >/dev/null 2>&1; then
+        if ! dpkg-query -W -f='${Status}' vlc-plugin-base 2>/dev/null | grep -q "install ok installed"; then
+            missing_deps+=("vlc-plugin-base")
+        fi
     fi
     if ! python3 -c "import vlc" >/dev/null 2>&1; then
         missing_deps+=("python3-vlc")
@@ -122,7 +139,7 @@ else
     fi
     if [[ ${#missing_deps[@]} -gt 0 ]]; then
         echo "Warning: Missing dependencies detected: ${missing_deps[*]}" >&2
-        echo "Install them with: sudo apt install -y vlc python3-vlc alsa-utils (or re-run with --install-deps)" >&2
+        echo "Install them with: sudo apt-get install -y --no-install-recommends vlc-bin vlc-plugin-base python3-vlc alsa-utils (or re-run with --install-deps)" >&2
     fi
 fi
 

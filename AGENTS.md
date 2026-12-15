@@ -11,7 +11,7 @@ RATA (Retail Audio Timing Application) is a lightweight, unattended background m
 
 * **Target OS:** Raspberry Pi OS Trixie (Debian 13), running as a `systemd` service (`radio.service`).
 * **Target Python:** Python 3.13 (minimum supported: Python 3.11+ using stdlib `tomllib`).
-* **System Packages:** `vlc`, `python3-vlc`, `alsa-utils` (installed via `apt`).
+* **System Packages:** `vlc-bin`, `vlc-plugin-base`, `python3-vlc`, `alsa-utils` (installed via `apt --no-install-recommends` for headless operation; `RadioPlayer` passes `--aout=alsa` and `--no-video`).
 * **License:** EUPL 1.2 (`LICENSE`).
 
 ---

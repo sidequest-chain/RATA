@@ -348,6 +348,17 @@ class TestRadioPlayer(unittest.TestCase):
                 self.assertFalse(rp.play_announcement(ann, timeout=10.0))
             self.assertTrue(temp_hang.released)
 
+    def test_init_vlc_passes_headless_and_alsa_args(self):
+        inst = FakeVLCInstance()
+        with mock.patch.object(play_audio.vlc, "Instance", return_value=inst) as instance_mock:
+            play_audio.RadioPlayer("hw:2,0")
+        instance_mock.assert_called_once_with("--aout=alsa", "--no-video", "--alsa-audio-device=hw:2,0")
+
+        inst2 = FakeVLCInstance()
+        with mock.patch.object(play_audio.vlc, "Instance", return_value=inst2) as instance_mock2:
+            play_audio.RadioPlayer(None)
+        instance_mock2.assert_called_once_with("--aout=alsa", "--no-video")
+
     def test_release_stops_and_releases_player_and_instance(self):
         bg = FakePlayer()
         inst = FakeVLCInstance(bg_player=bg)

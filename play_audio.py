@@ -103,7 +103,7 @@ class RadioPlayer:
             self.instance.release()
             self.instance = None
 
-        args = ["--aout=alsa"]
+        args = ["--aout=alsa", "--no-video"]
         if self.audio_device_name:
             args.append(f"--alsa-audio-device={self.audio_device_name}")
         else:

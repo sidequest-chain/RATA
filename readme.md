@@ -1,35 +1,60 @@
 # RATA (Retail Audio Timing Application)
 
-If you need simple background music and scheduled announcements in a shop on a Raspberry Pi, RATA is built to stay out of your way and run reliably. You configure your opening hours, music folder, and optional announcements in `config.toml`, and the script handles playback, volume ducking, midnight schedule rollovers, and daily log rotation automatically.
+RATA is a Python daemon for Raspberry Pi that plays looping background audio during configured store hours and triggers scheduled audio announcements with automatic volume ducking. It runs unattended via `systemd`, rotates daily log files and weekday schedules at midnight, and reloads `config.toml` changes at a configurable interval.
 
-## Technical Overview
+## Index
 
-* **Target Platform:** Raspberry Pi OS Trixie (Debian 13) and Bookworm (Debian 12).
-* **Runtime:** Python 3.11+ (Raspberry Pi OS Trixie ships with Python 3.13 and built-in `tomllib`, so no `pip` or `venv` packages are required). Older Raspberry Pi OS Bullseye (Python 3.9) additionally requires `sudo apt install -y python3-tomli`.
-* **System Dependencies:** `vlc`, `python3-vlc`, and `alsa-utils`.
-* **Config Standard:** TOML v1.0.0 native times (`HH:MM:SS`), with full backward compatibility for legacy `"HH:MM"` string configs and `[weekly_schedule.<day>]` sections.
+* [Requirements](#requirements)
+* [Installation](#installation)
+* [Audio Device Configuration](#audio-device-configuration)
+* [Configuration](#configuration)
+  * [Operating Hours & Weekly Schedule](#operating-hours--weekly-schedule)
+  * [Background Music](#background-music)
+  * [Announcements](#announcements)
+  * [Config Reload & Memory Logging](#config-reload--memory-logging)
+* [Running as a Systemd Service](#running-as-a-systemd-service)
+* [Logs & Troubleshooting](#logs--troubleshooting)
+* [Testing](#testing)
+* [License](#license)
+
+## Requirements
+
+* **Target OS:** Raspberry Pi OS Trixie (Debian 13) and Bookworm (Debian 12). Headless Lite is the default deployment target.
+* **Python:** 3.11+ (Raspberry Pi OS Trixie includes Python 3.13 with standard-library `tomllib`; no `pip` or `venv` packages are needed). Older Raspberry Pi OS Bullseye (Python 3.9) additionally requires `sudo apt-get install -y python3-tomli`.
+* **System Packages (Headless Default):** `vlc-bin`, `vlc-plugin-base`, `python3-vlc`, and `alsa-utils` installed with `--no-install-recommends` (avoids Qt6, GTK3, X11, and Wayland GUI dependencies).
 
 ## Installation
 
-1. Update your Raspberry Pi and install the required system packages:
+1. Clone the repository into `~/Radio` (or any target directory):
 
 ```sh
-sudo apt update && sudo apt upgrade -y
-sudo apt install -y vlc python3-vlc alsa-utils git
-```
-
-2. Clone the repository into `~/Radio` (or any directory you prefer):
-
-```sh
+sudo apt-get update
+sudo apt-get install -y git
 git clone https://github.com/sidequest-chain/RATA.git ~/Radio
 cd ~/Radio
 ```
 
-*(Alternatively, `./install_service.sh --install-deps` in the service setup step can install `vlc`, `python3-vlc`, and `alsa-utils` for you.)*
+2. Install system audio dependencies using either option below:
 
-## Finding the Correct Audio Device
+**Headless (Default / Recommended for Raspberry Pi OS Lite):**
 
-List available playback hardware devices with:
+```sh
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends vlc-bin vlc-plugin-base python3-vlc alsa-utils
+```
+
+**Full VLC (Optional, if desktop VLC GUI and video output plugins are also required):**
+
+```sh
+sudo apt-get update
+sudo apt-get install -y vlc python3-vlc alsa-utils
+```
+
+*(If you use `./install_service.sh` in the service setup step, pass `--install-deps` for the headless package set or `--install-deps-full` for the full package set.)*
+
+## Audio Device Configuration
+
+List available ALSA playback devices:
 
 ```sh
 aplay -l
@@ -44,18 +69,23 @@ card 1: vc4hdmi1 [vc4-hdmi-1], device 0: MAI PCM i2s-hifi-0 [MAI PCM i2s-hifi-0]
 card 2: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 Headphones]
 ```
 
-* **Raspberry Pi OS Trixie Lite (ALSA):** Leave `audio_output_device = ""` in `config.toml` to auto-detect the headphone/analog jack, or set a specific ALSA device such as `"hw:2,0"`.
-* **Raspberry Pi OS Trixie Desktop (PipeWire):** If direct hardware access (`hw:X,Y`) reports *Device or resource busy* because PipeWire owns the card, set `audio_output_device = "default"` so ALSA routes cleanly through `pipewire-alsa`.
+Set `audio_output_device` in `config.toml`:
+
+* `""` (empty): auto-detects the Raspberry Pi headphone/analog ALSA output via `aplay -l`, falling back to checking `/dev/snd/pcmC0D0p` and `/dev/snd/pcmC1D0p`.
+* `"hw:X,Y"`: targets a specific ALSA hardware device (e.g., `"hw:2,0"` on Raspberry Pi OS Lite).
+* `"default"`: routes audio through the ALSA default device (`pipewire-alsa`) on Raspberry Pi OS Desktop (PipeWire) if direct `hw:X,Y` access fails with *Device or resource busy*.
 
 ## Configuration
 
-Place `config.toml` inside your RATA working directory. At startup, `play_audio.py` resolves its working directory automatically in this order:
+Edit `config.toml` in your RATA directory. At startup, `play_audio.py` resolves `WORKING_DIR` in this order:
 
 1. `RATA_DIR` environment variable (if set),
-2. the directory containing `play_audio.py` (when `config.toml` exists alongside it),
-3. fallback `~/Radio/`.
+2. the directory containing `play_audio.py` (when `config.toml` exists in the same directory),
+3. fallback `~/Radio`.
 
-### Operating Hours & Native Time Syntax
+### Operating Hours & Weekly Schedule
+
+`config.toml` uses TOML v1.0.0 native times (`HH:MM:SS`) and inline weekday tables:
 
 ```toml
 audio_output_device = ""
@@ -63,6 +93,8 @@ background_music_folder = "bgmusic"
 
 default_open_time = 09:00:00
 default_close_time = 21:00:00
+time_before_opening = 15
+time_after_closing = 15
 
 [weekly_schedule]
 # monday = { open_time = 11:00:00, close_time = 18:30:00 }
@@ -70,17 +102,19 @@ monday    = {}
 tuesday   = {}
 ```
 
-Legacy store configurations using quoted strings (`"09:00"`) and `[weekly_schedule.monday]` sections continue to work without any changes.
+* Playback runs between `(open_time - time_before_opening)` and `(close_time + time_after_closing)`, including windows that cross midnight.
+* Legacy store configs using quoted time strings (`"09:00"`) and `[weekly_schedule.<day>]` tables remain 100% supported.
+* At midnight, `play_audio.py` rotates the log file and recomputes the new weekday's schedule and announcements.
 
 ### Background Music
 
-1. Create a `bgmusic` directory inside your working directory (or set `background_music_folder` to an absolute path or a path relative to the working directory).
+1. Create `bgmusic/` inside the working directory, or set `background_music_folder` to an absolute path or a path relative to the working directory.
 2. Place `.mp3` or `.wav` files in that directory.
-3. Tracks are sorted deterministically by filename and played in a loop during operating hours (adjusted by `time_before_opening` and `time_after_closing`).
+3. Tracks are sorted case-insensitively by filename and played in a continuous loop during the active schedule window. If a track enters `vlc.State.Error`, playback advances to the next file.
 
 ### Announcements
 
-Configure daily announcements under `default_announcements`, or override specific weekdays under `[announcements]`:
+Configure daily announcements in `default_announcements`, or override specific weekdays under `[announcements]`:
 
 ```toml
 default_announcements = { "12:00" = "announcements/noon_chime.mp3" }
@@ -89,35 +123,37 @@ default_announcements = { "12:00" = "announcements/noon_chime.mp3" }
 friday = { "12:00" = "announcements/noon_chime.mp3", "18:00" = "announcements/weekend_promo.mp3" }
 ```
 
-* Relative file paths are resolved against the RATA working directory; absolute paths are also supported.
-* If a weekday table under `[announcements]` is non-empty, it replaces `default_announcements` for that day.
-* During an announcement, background music volume automatically ducks to `20%` and is restored to `100%` once the announcement finishes (or errors).
+* Relative paths are resolved against `WORKING_DIR`; absolute paths are also supported.
+* A non-empty weekday table under `[announcements]` replaces `default_announcements` for that day.
+* When an announcement triggers, background music volume is set to `20%` and restored to `100%` in a `finally` block regardless of whether playback succeeds, errors, or times out.
 
-### Automatic Config Reload & Memory Logging
+### Config Reload & Memory Logging
 
-* `config_check_interval` (default: `120` minutes) controls how often `play_audio.py` checks `config.toml` for changes and reloads automatically. To apply edits immediately without waiting, run `sudo systemctl restart radio.service`.
-* Set `enable_memory_logging = true` to log process RSS memory usage in KB at startup, track changes, and end-of-day stops for troubleshooting.
+* `config_check_interval` (default: `120` minutes) sets how often `play_audio.py` hashes `config.toml` using monotonic elapsed time and reloads on change. To apply edits immediately, run `sudo systemctl restart radio.service`.
+* `enable_memory_logging = true` logs process peak RSS memory in KB via `resource.getrusage` on startup, track switches, and end-of-day stops.
 
-## Setup the Service (Systemd)
+## Running as a Systemd Service
 
-### Option 1: Automatic Setup with `install_service.sh` (Recommended)
+### Option 1: Automatic Setup (`install_service.sh`)
 
-Run the installer script from your RATA directory. It automatically detects your current non-root username and directory, creates `bgmusic/` if missing, ensures the user is in the `audio` group, writes `/etc/systemd/system/radio.service`, and enables/starts the service:
+Run from the cloned RATA directory:
 
 ```sh
 chmod +x install_service.sh
-./install_service.sh
+./install_service.sh --install-deps
 ```
 
-Useful flags and options:
+`install_service.sh` performs the following steps:
 
-* `./install_service.sh --install-deps` — also installs `vlc`, `python3-vlc`, and `alsa-utils` via `apt-get`.
-* `./install_service.sh --no-start` — installs and enables the unit without starting it yet.
-* `./install_service.sh <username>` — installs the service for a specific system user instead of the current user.
+1. Detects the target non-root user (`<username>` argument -> `$SUDO_USER` -> current user; refuses implicit `root`) and script directory.
+2. Ensures `bgmusic/` exists and adds the target user to the `audio` group if present.
+3. Checks required packages or installs them (`--install-deps` for headless `vlc-bin vlc-plugin-base python3-vlc alsa-utils`, or `--install-deps-full` for desktop `vlc`).
+4. Writes `/etc/systemd/system/radio.service` with `WorkingDirectory` and `Environment=RATA_DIR` set to the script directory.
+5. Runs `systemctl daemon-reload`, `systemctl enable radio.service`, and `systemctl restart radio.service` (skip restart with `--no-start`).
 
 ### Option 2: Manual Setup
 
-Create `/etc/systemd/system/radio.service` (replace `User=pi` and `/home/pi/Radio` with your actual Raspberry Pi username and RATA directory):
+Create `/etc/systemd/system/radio.service` (replace `<user>` and `/home/<user>/Radio` with your system username and directory):
 
 ```ini
 [Unit]
@@ -126,14 +162,14 @@ After=multi-user.target sound.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /home/pi/Radio/play_audio.py
-WorkingDirectory=/home/pi/Radio
-Environment=RATA_DIR=/home/pi/Radio
+ExecStart=/usr/bin/python3 /home/<user>/Radio/play_audio.py
+WorkingDirectory=/home/<user>/Radio
+Environment=RATA_DIR=/home/<user>/Radio
 StandardOutput=journal
 StandardError=journal
 Restart=always
 RestartSec=5
-User=pi
+User=<user>
 
 [Install]
 WantedBy=multi-user.target
@@ -147,19 +183,22 @@ sudo systemctl enable radio.service
 sudo systemctl start radio.service
 ```
 
-## Logs
+## Logs & Troubleshooting
 
-View service logs in real time:
-
-```sh
-sudo journalctl -u radio.service -f
-```
-
-Daily application logs are also written to `logs/` inside your working directory (for example, `12152026.log`).
+* Service status and live `systemd` journal output:
+  ```sh
+  sudo systemctl status radio.service
+  sudo journalctl -u radio.service -f
+  ```
+* Daily application logs are written to `<working_dir>/logs/MMDDYYYY.log`.
+* To test headless audio output directly on the target device without `play_audio.py`:
+  ```sh
+  cvlc --aout alsa --no-video --alsa-audio-device default /path/to/test.mp3
+  ```
 
 ## Testing
 
-Run the unit test suite (mocks VLC so it executes without audio hardware):
+Run the unit test suite (uses mocked `vlc` so no audio hardware is required):
 
 ```sh
 python3 -m unittest discover -s tests -v
@@ -167,4 +206,4 @@ python3 -m unittest discover -s tests -v
 
 ## License
 
-Licensed under the **EUPL 1.2**. See [LICENSE](LICENSE) for full terms.
+Licensed under the **EUPL 1.2**. See [LICENSE](LICENSE).
